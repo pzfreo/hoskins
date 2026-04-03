@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """
-soundhole_template.py — generates 3D-printable SVG templates for a soundhole.
+soundhole_template.py — generates 3D-printable SVG and DXF templates for a soundhole.
 
-Produces two files:
-  soundhole_template.svg         — solid black soundhole shape
-  soundhole_template_inverse.svg — filled rectangle with soundhole cut out,
-                                   rotated to minimise bounding box, 20mm padding
+Produces four files:
+  soundhole_template.svg / .dxf         — solid soundhole shape
+  soundhole_template_inverse.svg / .dxf — filled rectangle with soundhole cut out,
+                                          rotated to minimise bounding box, 20mm padding
 
 Usage:  python3 soundhole_template.py
 """
 
 import math
 import numpy as np
+import ezdxf
+import trimesh
 from matplotlib.text import TextPath
 from matplotlib.font_manager import FontProperties
 from shapely.geometry import Polygon, Point
@@ -30,6 +32,7 @@ PADDING_MM  = 12.0    # positive template margin
 INV_PADDING_MM = 20.0 # inverse template padding
 LABEL_FILL  = 0.42    # label size as fraction of circle diameter (positive template)
 BEZIER_STEPS = 64
+TEMPLATE_THICKNESS_MM = 0.8   # STL extrusion depth
 
 # ── RAW GEOMETRY ──────────────────────────────────────────────────────────────
 
@@ -90,7 +93,77 @@ def shapely_to_svg_path(geom):
             parts.append("Z")
     return " ".join(parts)
 
-# ── STENCIL LETTER PATH ───────────────────────────────────────────────────────
+# ── LETTER GEOMETRY (shared by SVG and STL) ──────────────────────────────────
+
+def letter_shapely_raw(char, cx_raw, cy_raw, target_size_raw):
+    """
+    Shapely polygon for a character in raw SVG coordinates, centered at
+    (cx_raw, cy_raw) with largest dimension = target_size_raw.
+    Bezier curves are discretised; inner loops (e.g. counters of B) are holes.
+    """
+    fp = FontProperties(fname=FONT_PATH)
+    tp = TextPath((0, 0), char, size=1, prop=fp)
+    bb = tp.get_extents()
+    char_cx = (bb.xmin + bb.xmax) / 2
+    char_cy = (bb.ymin + bb.ymax) / 2
+    scale = target_size_raw / max(bb.width, bb.height)
+
+    def tr(x, y):   # mpl → SVG raw coords (flip Y)
+        return cx_raw + (x - char_cx) * scale, cy_raw - (y - char_cy) * scale
+
+    def quad(p0, p1, p2, n=8):
+        return [tr((1-t)**2*p0[0]+2*(1-t)*t*p1[0]+t**2*p2[0],
+                   (1-t)**2*p0[1]+2*(1-t)*t*p1[1]+t**2*p2[1]) for t in np.linspace(0,1,n+1)[1:]]
+
+    def cubic(p0, p1, p2, p3, n=8):
+        return [tr((1-t)**3*p0[0]+3*(1-t)**2*t*p1[0]+3*(1-t)*t**2*p2[0]+t**3*p3[0],
+                   (1-t)**3*p0[1]+3*(1-t)**2*t*p1[1]+3*(1-t)*t**2*p2[1]+t**3*p3[1])
+                for t in np.linspace(0,1,n+1)[1:]]
+
+    subpaths, cur, last = [], [], (0.0, 0.0)
+    for verts, code in tp.iter_segments():
+        if code == tp.MOVETO:
+            if len(cur) >= 3: subpaths.append(cur)
+            cur  = [tr(verts[0], verts[1])]
+            last = (verts[0], verts[1])
+        elif code == tp.LINETO:
+            cur.append(tr(verts[0], verts[1]))
+            last = (verts[0], verts[1])
+        elif code == tp.CURVE3:
+            cp, ep = (verts[0],verts[1]), (verts[2],verts[3])
+            cur.extend(quad(last, cp, ep)); last = ep
+        elif code == tp.CURVE4:
+            cp1,cp2,ep = (verts[0],verts[1]),(verts[2],verts[3]),(verts[4],verts[5])
+            cur.extend(cubic(last, cp1, cp2, ep)); last = ep
+        elif code == tp.CLOSEPOLY:
+            if len(cur) >= 3: subpaths.append(cur)
+            cur = []
+    if len(cur) >= 3: subpaths.append(cur)
+
+    polys = []
+    for pts in subpaths:
+        try:
+            p = Polygon(pts).buffer(0)
+            if p.area > 1e-6: polys.append(p)
+        except Exception: pass
+
+    if not polys: return Polygon()
+
+    # Even-odd classification: count how many other polygons contain each one.
+    # Even depth (0, 2, …) → outer/filled; odd depth (1, 3, …) → hole.
+    outer, holes = [], []
+    for i, p in enumerate(polys):
+        depth = sum(1 for j, q in enumerate(polys)
+                    if i != j and q.contains(p.representative_point()))
+        (holes if depth % 2 else outer).append(p)
+
+    result = unary_union(outer)
+    if holes:
+        result = result.difference(unary_union(holes))
+    return result
+
+
+# ── STENCIL LETTER PATH (SVG) ─────────────────────────────────────────────────
 
 def letter_path(char, cx_mm, cy_mm, target_mm):
     """
@@ -215,6 +288,100 @@ def generate_inverse():
     print(f"Written: soundhole_template_inverse.svg  ({vw:.1f} x {vh:.1f} mm, rotated {rot_angle:.1f}°)")
 
 
+# ── DXF GENERATION ───────────────────────────────────────────────────────────
+
+def dxf_pts(shapely_ring):
+    """Extract (x, y_flipped) mm points from a shapely ring for DXF (Y-up)."""
+    return [(sc(x), -sc(y)) for x, y in shapely_ring.coords]
+
+def generate_positive_dxf():
+    """Single closed polyline of the soundhole shape."""
+    shape = soundhole_shape()
+    # Use the exterior of the unioned shape (already the correct outline)
+    pts = dxf_pts(shape.exterior)
+
+    doc = ezdxf.new(units=4)  # 4 = millimetres
+    msp = doc.modelspace()
+    msp.add_lwpolyline(pts, dxfattribs={"closed": True, "layer": "soundhole"})
+
+    doc.saveas("soundhole_template.dxf")
+    print("Written: soundhole_template.dxf")
+
+
+def generate_inverse_dxf():
+    """Two closed polylines: outer rectangle + soundhole hole (separate loops)."""
+    rot_angle = -math.degrees(math.atan2(T_CX - B_CX, B_CY - T_CY))
+    rot_cx = (T_CX + B_CX) / 2
+    rot_cy = (T_CY + B_CY) / 2
+
+    hole = soundhole_shape()
+    rotated_hole = affinity.rotate(hole, rot_angle, origin=(rot_cx, rot_cy))
+
+    pad_raw = INV_PADDING_MM / _SCALE
+    minx, miny, maxx, maxy = rotated_hole.bounds
+    rx0, ry0 = minx - pad_raw, miny - pad_raw
+    rx1, ry1 = maxx + pad_raw, maxy + pad_raw
+
+    # Rectangle corners (Y-flipped for DXF)
+    rect_pts = [
+        (sc(rx0), -sc(ry0)), (sc(rx1), -sc(ry0)),
+        (sc(rx1), -sc(ry1)), (sc(rx0), -sc(ry1)),
+    ]
+    hole_pts = dxf_pts(rotated_hole.exterior)
+
+    doc = ezdxf.new(units=4)
+    msp = doc.modelspace()
+    # Outer rectangle on one layer, soundhole hole on another —
+    # slicers treat two closed loops as wall + hole automatically.
+    msp.add_lwpolyline(rect_pts,  dxfattribs={"closed": True, "layer": "outline"})
+    msp.add_lwpolyline(hole_pts,  dxfattribs={"closed": True, "layer": "cutout"})
+
+    doc.saveas("soundhole_template_inverse.dxf")
+    print(f"Written: soundhole_template_inverse.dxf")
+
+
+# ── STL GENERATION ───────────────────────────────────────────────────────────
+
+def shape_to_mm(geom):
+    """Scale shapely geometry to mm and flip Y (SVG→standard Y-up for 3D)."""
+    return affinity.scale(geom, xfact=_SCALE, yfact=-_SCALE, origin=(0, 0))
+
+def extrude_to_stl(geom_mm, path):
+    mesh = trimesh.creation.extrude_polygon(geom_mm, height=TEMPLATE_THICKNESS_MM)
+    mesh.export(path)
+    print(f"Written: {path}")
+
+def generate_positive_stl():
+    shape = soundhole_shape()
+    t_ltr = letter_shapely_raw("T", T_CX, T_CY, T_R * 2 * LABEL_FILL)
+    b_ltr = letter_shapely_raw("B", B_CX, B_CY, B_R * 2 * LABEL_FILL)
+    shape = shape.difference(unary_union([t_ltr, b_ltr]))
+    extrude_to_stl(shape_to_mm(shape), "soundhole_template.stl")
+
+
+def generate_inverse_stl():
+    rot_angle = -math.degrees(math.atan2(T_CX - B_CX, B_CY - T_CY))
+    rot_cx = (T_CX + B_CX) / 2
+    rot_cy = (T_CY + B_CY) / 2
+
+    hole = soundhole_shape()
+    rotated_hole = affinity.rotate(hole, rot_angle, origin=(rot_cx, rot_cy))
+
+    pad_raw = INV_PADDING_MM / _SCALE
+    minx, miny, maxx, maxy = rotated_hole.bounds
+    rx0, ry0, rx1, ry1 = minx-pad_raw, miny-pad_raw, maxx+pad_raw, maxy+pad_raw
+    rect = Polygon([(rx0,ry0),(rx1,ry0),(rx1,ry1),(rx0,ry1)])
+
+    # Letter positions: beside circles in solid (rotated coords)
+    rT_cx, rT_cy = rotate_pt(T_CX, T_CY, rot_cx, rot_cy, rot_angle)
+    rB_cx, rB_cy = rotate_pt(B_CX, B_CY, rot_cx, rot_cy, rot_angle)
+    t_ltr = letter_shapely_raw("T", rT_cx - T_R * 1.8, rT_cy, T_R * 2 * LABEL_FILL)
+    b_ltr = letter_shapely_raw("B", rB_cx - B_R * 1.8, rB_cy, B_R * 2 * LABEL_FILL)
+
+    template = rect.difference(rotated_hole).difference(unary_union([t_ltr, b_ltr]))
+    extrude_to_stl(shape_to_mm(template), "soundhole_template_inverse.stl")
+
+
 def generate():
     x0, y0, x1, y1 = bounds()
     p = PADDING_MM
@@ -223,9 +390,14 @@ def generate():
 
     generate_positive(vx, vy, vw, vh)
     generate_inverse()
+    generate_positive_dxf()
+    generate_inverse_dxf()
+    generate_positive_stl()
+    generate_inverse_stl()
 
     print(f"  Scale: {'measured' if MEASURED_LENGTH_MM else 'Inkscape 96 DPI'} → {_SCALE:.6f} mm/unit")
     print(f"  Soundhole: {sc(_RAW_LENGTH):.2f} mm  T-r={sc(T_R):.2f} mm  B-r={sc(B_R):.2f} mm")
+    print(f"  Thickness: {TEMPLATE_THICKNESS_MM} mm")
 
 
 if __name__ == "__main__":
